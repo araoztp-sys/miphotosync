@@ -1,0 +1,272 @@
+name: APK
+on: workflow_dispatch
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: devcxl/PhotoSync
+          submodules: recursive
+      - uses: actions/setup-java@v6
+        with: {distribution: temurin, java-version: '17'}
+      - uses: android-actions/setup-android@v4
+        with: {packages: platform-tools}
+      - name: Patch
+        run: |
+          cat > patch.py <<'PY'
+          import pathlib,re,shutil
+          P=pathlib.Path
+          def sub(f,old,new):
+              s=P(f).read_text(); assert old in s,(f,old); P(f).write_text(s.replace(old,new,1))
+          J='app/src/main/java/cn/devcxl/photosync/'
+          # English as default language
+          import xml.etree.ElementTree as ET
+          ET.register_namespace('xliff','urn:oasis:names:tc:xliff:document:1.2')
+          ET.register_namespace('tools','http://schemas.android.com/tools')
+          key=lambda e:(e.tag,e.get('name'))
+          for en in pathlib.Path('.').glob('*/src/main/res/values-en/*.xml'):
+              base=en.parent.parent/'values'/en.name
+              if not base.exists():
+                  shutil.copy(en,base); continue
+              tree=ET.parse(base); root=tree.getroot()
+              new={key(e):e for e in ET.parse(en).getroot()}
+              for i,e in enumerate(list(root)):
+                  if key(e) in new: root[i]=new.pop(key(e))
+              root.extend(new.values())
+              tree.write(base,encoding='utf-8',xml_declaration=True)
+          P(J+'FolderExport.kt').write_text('''package cn.devcxl.photosync
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.DocumentsContract
+          import android.widget.Toast
+          import java.io.File
+
+          private fun prefs(c: Context) = c.getSharedPreferences("folder", Context.MODE_PRIVATE)
+
+          /** Copies the untouched camera file (ARW or JPG) to the chosen folder. */
+          fun copyToFolder(c: Context, f: File): Boolean = runCatching {
+              val tree = Uri.parse(prefs(c).getString("uri", null) ?: error("no folder"))
+              val dir = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+              val out = DocumentsContract.createDocument(c.contentResolver, dir, "application/octet-stream", f.name)!!
+              c.contentResolver.openOutputStream(out)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
+              true
+          }.getOrDefault(false)
+
+          class FolderActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 1)
+              }
+
+              override fun onActivityResult(r: Int, result: Int, data: Intent?) {
+                  data?.data?.let {
+                      contentResolver.takePersistableUriPermission(it,
+                          Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                      prefs(this).edit().putString("uri", it.toString()).apply()
+                      Toast.makeText(this, "Download folder saved", Toast.LENGTH_LONG).show()
+                  }
+                  finish()
+              }
+          }
+          ''')
+          sub(J+'App.kt','        applicationScope.launch {\n            val result = ingestor.onFileDownloaded(','''        applicationScope.launch {
+                      if (isRaw || isJpeg) {
+                          val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { copyToFolder(this@App, file) }
+                          android.os.Handler(mainLooper).post { android.widget.Toast.makeText(this@App, if (ok) "Saved ${file.name}" else "NOT saved: check download folder", android.widget.Toast.LENGTH_SHORT).show() }
+                      }
+                      val result = ingestor.onFileDownloaded(''')
+          sub('app/src/main/AndroidManifest.xml','</application>','''<activity android:name=".FolderActivity" android:exported="true" android:label="Download folder" android:taskAffinity=".folder">
+                      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+                  </activity>
+              </application>''')
+          sub('app/build.gradle','applicationId "cn.devcxl.photosync"','applicationId "cn.devcxl.photosync.mio"')
+          # Live view over USB PTP
+          sub(J+'ptp/camera/PtpCamera.kt','    private var deviceInfo: PtpDeviceInfo? = null','''    private var deviceInfo: PtpDeviceInfo? = null
+
+              /** Sony live view object; shares the session lock, so it waits while photos download. */
+              suspend fun liveViewData(): ByteArray? = locked { session.transactForData(0x1009, 0xFFFFC002.toInt()).data }''')
+          sub(J+'ptp/camera/PtpCamera.kt','        profile.onSessionStart(session, deviceInfo, diagnosticSink)\n','        profile.onSessionStart(session, deviceInfo, diagnosticSink)\n        LiveCamera.current = this\n')
+          P(J+'ptp/camera/LiveView.kt').write_text('''package cn.devcxl.photosync.ptp.camera
+
+          import android.app.Activity
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.FrameLayout
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlinx.coroutines.*
+
+          internal object LiveCamera { @Volatile var current: PtpCamera? = null }
+
+          /** Live view panel drawn over the main screen. Tap the image to enlarge or shrink it. */
+          object LivePanel {
+              fun attach(a: Activity) {
+                  var job: Job? = null
+                  var grid = false
+                  var zebra = 0
+                  var peak = false
+                  var hist = false
+                  var turn = 0
+                  var big = true
+                  val image = ImageView(a).apply { adjustViewBounds = true; visibility = View.GONE }
+                  val status = TextView(a).apply { setTextColor(-1) }
+                  var relayout: () -> Unit = {}
+                                    fun button(label: String, click: (Button) -> Unit) =
+                      Button(a).apply { text = label; textSize = 10f; minWidth = 0; minimumWidth = 0; setPadding(0, 0, 0, 0); setOnClickListener { click(this) } }
+                  val row = LinearLayout(a)
+                  row.addView(button("LIVE") { b ->
+                      if (job == null) {
+                          b.text = "LIVE ON"
+                          image.visibility = View.VISIBLE
+                          job = MainScope().launch {
+                              while (isActive) {
+                                  if (!image.isShown || image.windowVisibility != View.VISIBLE) { delay(500); continue }
+                                  try {
+                                      val data = LiveCamera.current?.liveViewData()
+                                      val frame = data?.let { withContext(Dispatchers.Default) { decode(it, grid, zebra, peak, hist, turn) } }
+                                      if (frame != null) { image.setImageBitmap(frame); status.text = ""; delay(200) }
+                                      else { status.text = "Waiting for camera..."; delay(500) }
+                                  } catch (e: CancellationException) {
+                                      throw e
+                                  } catch (e: Exception) {
+                                      status.text = "Live view error: " + e.message
+                                      delay(1000)
+                                  }
+                              }
+                          }
+                      } else {
+                          job?.cancel(); job = null
+                          b.text = "LIVE"; status.text = ""; image.visibility = View.GONE
+                      }
+                      relayout()
+                  })
+                  val row2 = row
+                  row2.addView(button("ROTAR") { turn = (turn + 90) % 360 })
+                  row2.addView(button("PEAK") { b -> peak = !peak; b.text = if (peak) "PEAK ON" else "PEAK" })
+                  row2.addView(button("HISTO") { b -> hist = !hist; b.text = if (hist) "HISTO ON" else "HISTO" })
+                  row.addView(button("GRID") { b -> grid = !grid; b.text = if (grid) "GRID ON" else "GRID" })
+                  row.addView(button("ZEBRA") { b -> zebra = (zebra + 1) % 4; b.text = arrayOf("ZEBRA", "ZEBRA 100", "ZEBRA 95", "ZEBRA 70")[zebra] })
+                  val panel = LinearLayout(a).apply {
+                      orientation = LinearLayout.VERTICAL
+                      addView(status); addView(image); addView(row)
+                      setPadding(0, 0, 0, (48 * resources.displayMetrics.density).toInt())
+                      addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                          override fun onViewAttachedToWindow(v: View) {}
+                          override fun onViewDetachedFromWindow(v: View) { job?.cancel() }
+                      })
+                  }
+                  val shutter = View(a).apply {
+                      background = android.graphics.drawable.GradientDrawable().apply {
+                          shape = android.graphics.drawable.GradientDrawable.OVAL
+                          setColor(-1754827)
+                          setStroke(8, -1)
+                      }
+                      setOnClickListener { MainScope().launch {
+                          try { LiveCamera.current?.remoteCapture() } catch (e: Exception) { status.text = "Capture error: " + e.message }
+                      } }
+                  }
+                  val side = (56 * a.resources.displayMetrics.density).toInt()
+                  panel.addView(shutter, 2, LinearLayout.LayoutParams(side, side).apply { gravity = Gravity.CENTER_HORIZONTAL })
+                  a.addContentView(panel, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START))
+                  relayout = {
+                      val full = big && job != null
+                      val size = if (full) -1 else -2
+                      panel.layoutParams = FrameLayout.LayoutParams(-1, size, Gravity.BOTTOM or Gravity.START)
+                      panel.setBackgroundColor(if (full) -16777216 else 0)
+                      panel.isClickable = full
+                      shutter.visibility = if (job != null) View.VISIBLE else View.GONE
+                      image.layoutParams = if (full) LinearLayout.LayoutParams(-1, 0, 1f)
+                          else LinearLayout.LayoutParams(a.resources.displayMetrics.widthPixels / 2, -2)
+                  }
+                  relayout()
+                  for (n in 0 until row.childCount) row.getChildAt(n).layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                  row.getChildAt(0).performClick() // start in live view
+              }
+
+              private fun decode(d: ByteArray, grid: Boolean, zebra: Int, peak: Boolean, hist: Boolean, turn: Int): Bitmap? {
+                  val start = (0 until d.size - 2).firstOrNull {
+                      d[it] == 0xFF.toByte() && d[it + 1] == 0xD8.toByte() && d[it + 2] == 0xFF.toByte() } ?: return null
+                  val options = BitmapFactory.Options().apply { inMutable = true }
+                  var bmp = BitmapFactory.decodeByteArray(d, start, d.size - start, options) ?: return null
+                  if (turn != 0) {
+                      val m = android.graphics.Matrix().apply { postRotate(turn.toFloat()) }
+                      bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true).copy(Bitmap.Config.ARGB_8888, true)
+                  }
+                  val w = bmp.width
+                  val h = bmp.height
+                  val src = IntArray(w * h)
+                  bmp.getPixels(src, 0, w, 0, 0, w, h)
+                  val lum = IntArray(src.size) { i ->
+                      val c = src[i]
+                      (((c shr 16) and 255) * 54 + ((c shr 8) and 255) * 183 + (c and 255) * 19) shr 8
+                  }
+                  if (zebra > 0) {
+                  val range = arrayOf(250..255, 242..255, 166..191)[zebra - 1]
+                      val px = IntArray(w * h)
+                      bmp.getPixels(px, 0, w, 0, 0, w, h)
+                      for (i in px.indices) {
+                          val c = px[i]
+                          val luma = (((c shr 16) and 255) * 54 + ((c shr 8) and 255) * 183 + (c and 255) * 19) shr 8
+                          if (luma in range && ((i % w + i / w) / 6) % 2 == 0) px[i] = -16777216
+                      }
+                      bmp.setPixels(px, 0, w, 0, 0, w, h)
+                  }
+                  if (peak) {
+                      for (py in 0 until h - 1) for (x in 0 until w - 1) {
+                          val i = py * w + x
+                          if (kotlin.math.abs(lum[i] - lum[i + 1]) + kotlin.math.abs(lum[i] - lum[i + w]) > 40)
+                              bmp.setPixel(x, py, -65536)
+                      }
+                  }
+                  if (hist) {
+                      val bins = IntArray(64)
+                      for (v in lum) bins[v / 4]++
+                      val top = bins.max().coerceAtLeast(1)
+                      val canvas = Canvas(bmp)
+                      val bar = w / 3 / 64f
+                      val left = w - 64 * bar - 8
+                      val paint = Paint().apply { color = -16777216; alpha = 150 }
+                      canvas.drawRect(left, h - h / 4f - 8, w - 8f, h - 8f, paint)
+                      paint.color = -1
+                      for (n in 0 until 64)
+                          canvas.drawRect(left + n * bar, h - 8 - h / 4f * bins[n] / top, left + (n + 1) * bar, h - 8f, paint)
+                  }
+                  if (grid) {
+                      val canvas = Canvas(bmp)
+                      val paint = Paint().apply { color = -1; alpha = 160; strokeWidth = 2f }
+                      for (n in 1..2) {
+                          canvas.drawLine(w * n / 3f, 0f, w * n / 3f, h.toFloat(), paint)
+                          canvas.drawLine(0f, h * n / 3f, w.toFloat(), h * n / 3f, paint)
+                      }
+                  }
+                  return bmp
+              }
+          }
+          ''')
+          sub(J+'activity/MainActivity.kt','override fun onCreate(savedInstanceState: Bundle?) {','''override fun onCreate(savedInstanceState: Bundle?) {
+                  window.decorView.post { cn.devcxl.photosync.ptp.camera.LivePanel.attach(this) }''')
+          # Bigger red shutter button
+          L='app/src/main/res/layout/activity_main.xml'
+          head,tail=P(L).read_text().split('android:id="@+id/remoteShutterButton"',1)
+          btn,rest=tail.split('/>',1)
+          for old,new in (('layout_width="32dp"','layout_width="64dp"'),('layout_height="26dp"','layout_height="64dp"'),('@drawable/bg_toggle_pill','@drawable/bg_red_shutter'),('padding="5dp"','padding="16dp"'),('@color/darkroom_text_primary','@android:color/white')):
+              assert old in btn,old; btn=btn.replace(old,new)
+          P(L).write_text(head+'android:id="@+id/remoteShutterButton"'+btn+'/>'+rest)
+          P('app/src/main/res/drawable/bg_red_shutter.xml').write_text('<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval"><solid android:color="#E53935"/></shape>')
+          PY
+          python3 patch.py
+      - run: sed -i '/org.gradle.java.home/d' gradle.properties && ./gradlew :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: {name: apk, path: app/build/outputs/apk/debug/*.apk}
