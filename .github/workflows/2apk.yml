@@ -1,0 +1,162 @@
+name: APK
+on: workflow_dispatch
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: devcxl/PhotoSync
+          submodules: recursive
+      - uses: actions/setup-java@v6
+        with: {distribution: temurin, java-version: '17'}
+      - uses: android-actions/setup-android@v4
+        with: {packages: platform-tools}
+      - name: Patch
+        run: |
+          cat > patch.py <<'PY'
+          import pathlib,re,shutil
+          P=pathlib.Path
+          def sub(f,old,new):
+              s=P(f).read_text(); assert old in s,(f,old); P(f).write_text(s.replace(old,new,1))
+          J='app/src/main/java/cn/devcxl/photosync/'
+          # English as default language
+          import xml.etree.ElementTree as ET
+          ET.register_namespace('xliff','urn:oasis:names:tc:xliff:document:1.2')
+          ET.register_namespace('tools','http://schemas.android.com/tools')
+          key=lambda e:(e.tag,e.get('name'))
+          for en in pathlib.Path('.').glob('*/src/main/res/values-en/*.xml'):
+              base=en.parent.parent/'values'/en.name
+              if not base.exists():
+                  shutil.copy(en,base); continue
+              tree=ET.parse(base); root=tree.getroot()
+              new={key(e):e for e in ET.parse(en).getroot()}
+              for i,e in enumerate(list(root)):
+                  if key(e) in new: root[i]=new.pop(key(e))
+              root.extend(new.values())
+              tree.write(base,encoding='utf-8',xml_declaration=True)
+          P(J+'FolderExport.kt').write_text('''package cn.devcxl.photosync
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.DocumentsContract
+          import android.widget.Toast
+          import java.io.File
+
+          private fun prefs(c: Context) = c.getSharedPreferences("folder", Context.MODE_PRIVATE)
+
+          /** Copies the untouched camera file (ARW or JPG) to the chosen folder. */
+          fun copyToFolder(c: Context, f: File): Boolean = runCatching {
+              val tree = Uri.parse(prefs(c).getString("uri", null) ?: error("no folder"))
+              val dir = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+              val out = DocumentsContract.createDocument(c.contentResolver, dir, "application/octet-stream", f.name)!!
+              c.contentResolver.openOutputStream(out)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
+              true
+          }.getOrDefault(false)
+
+          class FolderActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 1)
+              }
+
+              override fun onActivityResult(r: Int, result: Int, data: Intent?) {
+                  data?.data?.let {
+                      contentResolver.takePersistableUriPermission(it,
+                          Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                      prefs(this).edit().putString("uri", it.toString()).apply()
+                      Toast.makeText(this, "Download folder saved", Toast.LENGTH_LONG).show()
+                  }
+                  finish()
+              }
+          }
+          ''')
+          sub(J+'App.kt','        applicationScope.launch {\n            val result = ingestor.onFileDownloaded(','''        applicationScope.launch {
+                      if (isRaw || isJpeg) {
+                          val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { copyToFolder(this@App, file) }
+                          android.os.Handler(mainLooper).post { android.widget.Toast.makeText(this@App, if (ok) "Saved ${file.name}" else "NOT saved: check download folder", android.widget.Toast.LENGTH_SHORT).show() }
+                      }
+                      val result = ingestor.onFileDownloaded(''')
+          sub('app/src/main/AndroidManifest.xml','</application>','''<activity android:name=".FolderActivity" android:exported="true" android:label="Download folder" android:taskAffinity=".folder">
+                      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+                  </activity>
+              </application>''')
+          sub('app/build.gradle','applicationId "cn.devcxl.photosync"','applicationId "cn.devcxl.photosync.mio"')
+          # Live view over USB PTP
+          sub(J+'ptp/camera/PtpCamera.kt','    private var deviceInfo: PtpDeviceInfo? = null','''    private var deviceInfo: PtpDeviceInfo? = null
+
+              /** Sony live view object; shares the session lock, so it waits while photos download. */
+              suspend fun liveViewData(): ByteArray? = locked { session.transactForData(0x1009, 0xFFFFC002.toInt()).data }''')
+          sub(J+'ptp/camera/PtpCamera.kt','        profile.onSessionStart(session, deviceInfo, diagnosticSink)\n','        profile.onSessionStart(session, deviceInfo, diagnosticSink)\n        LiveCamera.current = this\n')
+          P(J+'ptp/camera/LiveView.kt').write_text('''package cn.devcxl.photosync.ptp.camera
+
+          import android.app.Activity
+          import android.graphics.BitmapFactory
+          import android.os.Bundle
+          import android.view.WindowManager
+          import android.widget.ImageView
+          import android.widget.TextView
+          import android.widget.FrameLayout
+          import kotlinx.coroutines.*
+
+          internal object LiveCamera { @Volatile var current: PtpCamera? = null }
+
+          class LiveViewActivity : Activity() {
+              private var job: Job? = null
+              private lateinit var image: ImageView
+              private lateinit var status: TextView
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  image = ImageView(this)
+                  status = TextView(this).apply { setTextColor(-1); setPadding(48, 96, 48, 0) }
+                  setContentView(FrameLayout(this).apply { setBackgroundColor(-16777216); addView(image); addView(status) })
+              }
+
+              override fun onStart() {
+                  super.onStart()
+                  job = MainScope().launch {
+                      while (isActive) {
+                          val camera = LiveCamera.current
+                          try {
+                              val data = camera?.liveViewData()
+                              val start = data?.let { d -> (0 until d.size - 2).firstOrNull {
+                                  d[it] == 0xFF.toByte() && d[it + 1] == 0xD8.toByte() && d[it + 2] == 0xFF.toByte() } }
+                              if (data != null && start != null) {
+                                  image.setImageBitmap(withContext(Dispatchers.Default) {
+                                      BitmapFactory.decodeByteArray(data, start, data.size - start) })
+                                  status.text = ""
+                                  delay(60)
+                              } else {
+                                  status.text = if (camera == null) "Open PhotoSync and connect the camera first" else "Waiting for live view..."
+                                  delay(500)
+                              }
+                          } catch (e: CancellationException) {
+                              throw e
+                          } catch (e: Exception) {
+                              status.text = "Live view error: " + e.message
+                              delay(1000)
+                          }
+                      }
+                  }
+              }
+
+              override fun onStop() {
+                  job?.cancel()
+                  super.onStop()
+              }
+          }
+          ''')
+          sub('app/src/main/AndroidManifest.xml','</application>','''<activity android:name=".ptp.camera.LiveViewActivity" android:exported="true" android:label="Live view" android:taskAffinity=".live">
+                      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+                  </activity>
+              </application>''')
+          PY
+          python3 patch.py
+      - run: sed -i '/org.gradle.java.home/d' gradle.properties && ./gradlew :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: {name: apk, path: app/build/outputs/apk/debug/*.apk}
