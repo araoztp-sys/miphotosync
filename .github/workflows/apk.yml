@@ -75,6 +75,6 @@ jobs:
           sub('app/build.gradle','applicationId "cn.devcxl.photosync"','applicationId "cn.devcxl.photosync.mio"')
           PY
           python3 patch.py
-      - run: ./gradlew :app:assembleDebug
+      - run: sed -i '/org.gradle.java.home/d' gradle.properties && ./gradlew :app:assembleDebug
       - uses: actions/upload-artifact@v4
         with: {name: apk, path: app/build/outputs/apk/debug/*.apk}
