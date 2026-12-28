@@ -89,7 +89,14 @@ jobs:
           sub(J+'ptp/camera/PtpCamera.kt','    private var deviceInfo: PtpDeviceInfo? = null','''    private var deviceInfo: PtpDeviceInfo? = null
 
               /** Sony live view object; shares the session lock, so it waits while photos download. */
-              suspend fun liveViewData(): ByteArray? = locked { session.transactForData(0x1009, 0xFFFFC002.toInt()).data }''')
+              suspend fun liveViewData(): ByteArray? = locked {
+                  try {
+                      session.transactForData(0x1009, 0xFFFFC002.toInt()).data
+                  } catch (e: Exception) {
+                      diagnosticSink.record(tag = "live", event = "frame_failed", fields = mapOf("why" to e.toString()), error = e)
+                      throw e
+                  }
+              }''')
           sub(J+'ptp/camera/PtpCamera.kt','        profile.onSessionStart(session, deviceInfo, diagnosticSink)\n','        profile.onSessionStart(session, deviceInfo, diagnosticSink)\n        LiveCamera.current = this\n')
           P(J+'ptp/camera/LiveView.kt').write_text('''package cn.devcxl.photosync.ptp.camera
 
